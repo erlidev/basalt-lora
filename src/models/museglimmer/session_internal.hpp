@@ -58,6 +58,7 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 // it has neither `side` nor the batch logits.
 struct Shared {
     int R = kRows;
+    float* lora_t = nullptr;   // --lora: this forward's adapter scratch (MuseGlimmerModel::lora_t; null: none)
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xn = nullptr;   // [R][E]
     float *qg = nullptr, *qp = nullptr;                                  // [R][qgkv rows], [R][n_head hd]
     void* act = nullptr;                                                 // wgemm activations

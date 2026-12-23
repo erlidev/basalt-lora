@@ -415,6 +415,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return fail("cannot open " + path);
     const int file = reads.file_fd(fd_);
+    if (tensor && !req.lora.empty()) return fail("--lora runs on one card or with --gpu-mode peer, not --gpu-mode tensor");
     if (tensor) return plan_tp2(req, reads, file);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
@@ -473,6 +474,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                 return fail(err);
         }
     }
+    if (!load_lora(req, err)) return fail(err);
     // the MTP block: drafts with --spec 2 or more
     if (g.mtp_layers > 0 && req.spec >= 2) {
         MtpWeights& m = mtp_w_[0];

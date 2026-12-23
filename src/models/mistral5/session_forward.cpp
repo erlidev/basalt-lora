@@ -6,6 +6,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/lora.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -153,12 +154,18 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const int stride = rows > kRows ? kSoloRows : kRows;
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
+    // --lora: q, k and v's correction from the same input (a prompt chunk's BF16 rows in xa, a window's floats), added
+    // to the product's first rows before the convolution reads them
+    const bk::LoraProj& li = b.gdp.lora_in;
     if (w.prompt_rows(rows)) {
+        if (li.on()) bk::lora_down(li, w.xa, bk::LoraIn::BF16, E, rows, m_.lora_t(), true, stream_);
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
     } else {
+        if (li.on()) bk::lora_down(li, w.xa, bk::LoraIn::F32, E, rows, m_.lora_t(), false, stream_);
         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
         bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     }
+    if (li.on()) bk::lora_up(li, m_.lora_t(), rows, w.proj, P, stream_);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
@@ -182,9 +189,26 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     const bool chunk = w.prompt_rows(rows);
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, nullptr,
+    // --lora: wo's input is the gated norm's floats, which the product only sees rounded: a window's come with its codes,
+    // a prompt chunk's are made again a slice of rows at a time beside the codes it already has
+    const bk::LoraProj& lo = b.gdp.lora_out;
+    const int slice = Mistral5Model::kLoraSlice;
+    const bool lo_with = lo.on() && !chunk && rows <= slice;
+    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, lo_with ? m_.lora_x() : nullptr,
                   chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
+    if (lo_with) {
+        bk::lora_down(lo, m_.lora_x(), bk::LoraIn::F32, s.out_cols(), rows, m_.lora_t(), false, stream_);
+    } else if (lo.on()) {
+        for (int r0 = 0; r0 < rows; r0 += slice) {
+            const int n = std::min(slice, rows - r0);
+            gdp_gate_norm(w.go + (size_t) r0 * s.out_cols(), w.proj + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
+                          m_.lora_x(), nullptr, GdpCodes::Q8_1, stream_);
+            bk::lora_down(lo, m_.lora_x(), bk::LoraIn::F32, s.out_cols(), n, m_.lora_t() + (size_t) r0 * lo.ranks(), chunk,
+                          stream_);
+        }
+    }
     mx8(w, b.gdp.out, nullptr, rows, w.upd);
+    if (lo.on()) bk::lora_up(lo, m_.lora_t(), rows, w.upd, E, stream_);
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -199,7 +223,10 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
+    // --lora: q, k and v's correction from the rows' floats, before the keys go to the cache
+    if (s.lora_qkv.on()) bk::lora_down(s.lora_qkv, x, bk::LoraIn::F32, E, rows, m_.lora_t(), w.prompt_rows(rows), stream_);
     mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
+    if (s.lora_qkv.on()) bk::lora_up(s.lora_qkv, m_.lora_t(), rows, w.proj, ld, stream_);
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
@@ -292,7 +319,14 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
                          m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
     }
+    // --lora: wo's correction from the attention's output (a window's q8_1 codes in w.xq, a prompt chunk's floats)
+    const bk::LoraProj& lo = s.lora_out;
+    if (lo.on()) {
+        if (use_q8) bk::lora_down(lo, w.xq, bk::LoraIn::Q8_1, qd, rows, m_.lora_t(), false, stream_);
+        else bk::lora_down(lo, w.att, bk::LoraIn::F32, qd, rows, m_.lora_t(), true, stream_);
+    }
     mx8(w, s.out, use_q8 ? nullptr : w.att, rows, out);
+    if (lo.on()) bk::lora_up(lo, m_.lora_t(), rows, out, g_.n_embd, stream_);
 }
 
 // The routed experts of the rows' inputs `x` (normed) into `out`: the router, the latent projection, the experts on the

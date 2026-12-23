@@ -4,6 +4,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/lora.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -282,6 +283,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
+        // --lora: q, k and v's correction from the layer's normed input as floats in tmp_ (an 8-bit or STQ layer's are there
+        // already; an FP4 layer's are normed here again: tmp_ is free until the attention stages its keys in it)
+        float* lora_t = m.lora_t(MuseGlimmerModel::kLoraPrompt);
+        if (w.lora_qkv.on()) {
+            if (!mx8 && !w.stq_qgkv.blob) stq_rms_norm_f32(x_, w.attn_norm, g.rms_eps, rows, E, tmp_, st);
+            bk::lora_down(w.lora_qkv, tmp_, bk::LoraIn::F32, E, rows, lora_t, true, st);
+        }
         if (mx8) {
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
             mx::Product p = one(w.qgkv, mxa_);
@@ -289,6 +297,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mx::run(p, st);
         } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        if (w.lora_qkv.on()) bk::lora_up(w.lora_qkv, lora_t, rows, qg_, QG, st);
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
@@ -304,6 +313,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             a.stage_bytes = stage_bytes_;
         }
         attn_prompt(a, rows, st);
+        if (w.lora_o.on()) bk::lora_down(w.lora_o, att_, bk::LoraIn::F32, qd, rows, lora_t, true, st);   // --lora: o's correction
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
             mx::Product p = one(w.o, mxa_);
@@ -315,6 +325,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
         }
+        if (w.lora_o.on()) bk::lora_up(w.lora_o, lora_t, rows, tmp_, E, st);
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
         if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);

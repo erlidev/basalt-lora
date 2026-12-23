@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/lora.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -60,6 +61,8 @@ struct LayerWeights {
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
+    /// --lora: q_proj|k_proj|v_proj beside qgkv's q, k and v rows (its gate rows have none), o_proj beside o (off: none)
+    kernels::LoraProj lora_qkv, lora_o;
 };
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
@@ -119,8 +122,15 @@ public:
     uint64_t card_spare() const { return card_spare_; }
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
+    /// --lora: the adapter's scratch between a projection's two products, [rows][kLoraMaxRanks]: the main forward's
+    /// (window_rows() rows), the side forward's beside the batch windows (kRows) and the prompt path's (kChunk), which
+    /// may run at the same time on their own streams (null: no adapter).
+    enum LoraScratch { kLoraMain, kLoraSide, kLoraPrompt };
+    float* lora_t(LoraScratch which) const { return lora_t_[which]; }
 
 private:
+    bool load_lora(const model::LoadRequest& req, std::string& err);   // lora.cpp
+    float* lora_t_[3] = {};
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);

@@ -6,6 +6,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/lora.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -57,11 +58,13 @@ struct Ports {
 
 struct SdsaWeights {
     Mx8 qkv, out, idx_q;
+    kernels::LoraProj lora_qkv, lora_out;   ///< --lora: wq|wk|wv and wo beside qkv and out (off: none; never the MTP block's)
     Bf16 idx_kw;   ///< the indexer's key projection (kIdxDim rows), its head weights, zero rows to a multiple of 16
     const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
 };
 struct GdpWeights {
     Mx8 in, out;
+    kernels::LoraProj lora_in, lora_out;    ///< --lora: wq|wk|wv beside in's first rows, wo beside out (off: none)
     Bf16 ab;       ///< the decay inputs (heads) and the steps' betas (heads x n)
     const float *conv = nullptr, *a_log = nullptr, *dt_bias = nullptr, *norm = nullptr;
 };
@@ -137,6 +140,12 @@ public:
     const float* readout(int rank = 0) const { return readout_[rank]; }
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
     KvFmt kv_fmt() const { return kv_; }
+    /// --lora: the adapter's scratch on the main card, which the sessions share as they share the stream: t [kLoraRows]
+    /// [kLoraMaxRanks] between a projection's two adapter products, and the DeltaProduct output's floats of kLoraSlice
+    /// rows (null: no adapter).
+    static constexpr int kLoraRows = 16384, kLoraSlice = 1024;
+    float* lora_t() const { return lora_t_; }
+    float* lora_x() const { return lora_x_; }
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
@@ -213,6 +222,9 @@ private:
     void* device_buf(uint64_t bytes, int rank = 0);
     bool pack_paired_downs(int rank, std::string& err);
     bool draft_vocab(std::string& err);
+    /// --lora: the adapter beside every mixer's projections, and its scratch (lora.cpp).
+    bool load_lora(const model::LoadRequest& req, std::string& err);
+    float *lora_t_ = nullptr, *lora_x_ = nullptr;
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
     // model_tp2.cpp: --gpu-mode tensor

@@ -748,6 +748,7 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
         const float v = t[i] * inv * wn[i];
         const size_t col = ((size_t) r * heads + h) * kGdpV + lane + 32 * i;
         if (y) y[col] = v;
+        if (!codes) continue;   // the floats alone (a LoRA's input, basalt/kernels/lora.hpp)
         if constexpr (MX) prefill::mxfp8::put_block(v, codes, col, gridDim.y, heads * kGdpV);
         else q8_1_put(v, static_cast<Q81*>(codes), col);
     }

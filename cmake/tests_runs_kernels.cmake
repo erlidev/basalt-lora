@@ -662,6 +662,12 @@ add_executable(bf16_gemv_parity tests/kernels/bf16_gemv_parity.cpp)
 target_include_directories(bf16_gemv_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(bf16_gemv_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME bf16_gemv_parity COMMAND bf16_gemv_parity --selftest)
+# the LoRA kernels against a double-precision host reference, untouched columns and row independence bit for bit
+add_executable(lora_parity tests/kernels/lora_parity.cpp)
+target_include_directories(lora_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(lora_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME lora_parity COMMAND lora_parity --selftest)
+set_tests_properties(lora_parity PROPERTIES SKIP_RETURN_CODE 77)
 
 if(BASALT_MODEL_QWEN4EXP)
 add_executable(s_gemv_q8k_parity tests/models/qwen4exp/kernels/s_gemv_q8k_parity.cpp)
