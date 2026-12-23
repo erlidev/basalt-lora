@@ -1,0 +1,133 @@
+# syntax=docker/dockerfile:1
+# deploy/ubuntu5090/Dockerfile - this fork's image for one RTX 5090 host (erlidev/basalt-lora), built by Komodo from the
+# repository root (build path ".", this file as the Dockerfile). The upstream Dockerfile with: the CUDA images from
+# Docker Hub, Mistral 5 and Muse Glimmer only, the commit in /etc/basalt-commit, and an entrypoint that takes the API key
+# from BASALT_API_KEY (end of file).
+#
+# Container image for Basalt: the engine, the Python server and its venv on an
+# NVIDIA CUDA 13 runtime.
+#
+# Build from the repository root:
+#   docker build -t basalt .
+#
+# The host needs an NVIDIA Blackwell GPU (compute capability 12.0) and a driver
+# of the R580 branch or newer. The GPU reaches the container through the NVIDIA
+# container runtime. Building needs no GPU: the engine is compiled for sm_120
+# with no device present, and nothing runs CUDA during the build.
+#
+# The tree inside the image is a release archive's, with the venv already
+# installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
+# binary finds its install root as the directory above itself, and reads the
+# expert profiles from <install root>/data/profiles, execs the python of
+# <install root>/.venv for `basalt serve` and looks for the basalt-vision
+# sidecar beside itself. The top directory is the same fixed path in both stages
+# because the venv's own scripts name it absolutely.
+#
+# The server runs as the unprivileged user basalt (uid and gid 1000) and writes
+# only to /data and /tmp, so the image runs with a read-only root
+# (--read-only --tmpfs /tmp). See docs/platforms.md#container-image.
+#
+# Mounts:
+#   /data    basalt_config.json (v2; tools/migrations/config_v1_to_v2.py converts
+#            an older file), its totals file beside it and, since HOME is pinned
+#            there, the server's folder per model under ~/.cache/basalt: its
+#            engine log and, when the conversation disk tier is on, that tier.
+#            Writable by uid 1000.
+#   /models  the .basalt model files, read-only
+
+ARG CUDA_TAG=13.4.3
+
+# ------------------------------------------------------------------ build stage
+FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
+
+# Models built into the image (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
+# architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
+ARG BASALT_MODELS="mistral5;museglimmer"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates cmake git python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/basalt
+COPY . /opt/basalt/
+RUN (git -C /opt/basalt rev-parse HEAD 2>/dev/null || echo unknown) > /opt/basalt/BASALT_COMMIT
+
+# The build makes .venv with uv (cmake/python_env.cmake) on the image's /usr/bin/python3, which the final stage has at the
+# same path: never on a Python uv would download into the builder's home, which the final stage does not copy.
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
+    && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
+       cmake --build build -j"$(nproc)"
+
+# ----------------------------------------------------------------- final stage
+FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
+
+# The base already carries cuBLAS, the one CUDA library the engine loads (the
+# CUDA runtime is linked into it). python3 is what the venv's python points at;
+# the FFmpeg libraries are loaded at run time for video input.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates libavcodec60 libavformat60 libavutil58 libswscale7 python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/basalt
+
+# The runtime tree: the binaries, the server and the tools it imports, the data/
+# the engine reads, the venv, and the licences.
+COPY --from=builder /opt/basalt/.venv            /opt/basalt/.venv
+COPY --from=builder /opt/basalt/bin              /opt/basalt/bin
+COPY --from=builder /opt/basalt/serve            /opt/basalt/serve
+COPY --from=builder /opt/basalt/tools            /opt/basalt/tools
+COPY --from=builder /opt/basalt/data             /opt/basalt/data
+COPY --from=builder /opt/basalt/pyproject.toml \
+                  /opt/basalt/uv.lock \
+                  /opt/basalt/
+COPY --from=builder /opt/basalt/BASALT_COMMIT /etc/basalt-commit
+COPY --from=builder /opt/basalt/LICENSE \
+                  /opt/basalt/THIRD_PARTY_LICENSES \
+                  /opt/basalt/
+
+# The bytecode is compiled here, as the read-only tree cannot take it at run
+# time; unchecked-hash keeps it valid whatever the files' times.
+RUN python3 -m compileall -q -j 0 --invalidation-mode unchecked-hash \
+        /opt/basalt/serve /opt/basalt/tools /opt/basalt/.venv/lib
+
+# The ubuntu base's own uid 1000 user gives way to basalt, which owns /data and
+# nothing else: the tree under /opt/basalt stays root's.
+RUN if getent passwd ubuntu >/dev/null; then userdel ubuntu && rm -rf /home/ubuntu; fi \
+    && if getent group ubuntu >/dev/null; then groupdel ubuntu; fi \
+    && groupadd --gid 1000 basalt \
+    && useradd --uid 1000 --gid basalt --home-dir /data --no-create-home --shell /usr/sbin/nologin basalt \
+    && mkdir -p /data /models \
+    && chown basalt:basalt /data
+
+ENV HOME=/data \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH=/opt/basalt/bin:$PATH
+
+USER 1000:1000
+
+# Serve the config from the /data mount, bound to 0.0.0.0 so a mapped port
+# reaches the server (loopback is the built-in default). Arguments given after
+# the image name follow the entrypoint, e.g. --api-key KEY. The served port is
+# server.port (8080) and the host mapping has to match it.
+EXPOSE 8080
+
+# The API key comes from the BASALT_API_KEY environment variable (a Komodo Variable): the wrapper writes it to a 0600
+# file under /tmp, drops it from the environment and passes --api-key-file, so the key is in neither the process list
+# nor the config. No key: no start (exit 64).
+COPY --chmod=755 <<'SCRIPT' /opt/basalt/bin/basalt-entrypoint
+#!/bin/sh
+set -eu
+if [ -z "${BASALT_API_KEY:-}" ]; then
+  echo "basalt-entrypoint: BASALT_API_KEY is not set; refusing to serve without an API key" >&2
+  exit 64
+fi
+umask 077
+printf '%s\n' "$BASALT_API_KEY" > /tmp/basalt-api-key
+unset BASALT_API_KEY
+exec basalt serve --config /data/basalt_config.json --host 0.0.0.0 --api-key-file /tmp/basalt-api-key "$@"
+SCRIPT
+
+ENTRYPOINT ["/opt/basalt/bin/basalt-entrypoint"]
