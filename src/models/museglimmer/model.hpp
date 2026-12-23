@@ -122,7 +122,7 @@ public:
     uint64_t card_spare() const { return card_spare_; }
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
-    /// --lora: the adapter's scratch between a projection's two products, [rows][kLoraMaxRanks]: the main forward's
+    /// --lora: the adapter's scratch between a projection's two products, rows of kernels::lora_t_stride floats: the main forward's
     /// (window_rows() rows), the side forward's beside the batch windows (kRows) and the prompt path's (kChunk), which
     /// may run at the same time on their own streams (null: no adapter).
     enum LoraScratch { kLoraMain, kLoraSide, kLoraPrompt };

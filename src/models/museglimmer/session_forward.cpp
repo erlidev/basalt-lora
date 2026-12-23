@@ -168,7 +168,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         if (w.lora_qkv.on()) kernels::lora_down(w.lora_qkv, x.act, kernels::LoraIn::BF16, E, rows, x.lora_t, false, st);
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
-        if (w.lora_qkv.on()) kernels::lora_up(w.lora_qkv, x.lora_t, rows, x.qg, QG, st);
+        if (w.lora_qkv.on()) kernels::lora_up(w.lora_qkv, x.lora_t, rows, x.qg, QG, false, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -199,7 +199,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         if (w.lora_o.on()) kernels::lora_down(w.lora_o, x.act, kernels::LoraIn::BF16, qd, rows, x.lora_t, false, st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
-        if (w.lora_o.on()) kernels::lora_up(w.lora_o, x.lora_t, rows, x.tmp, E, st);
+        if (w.lora_o.on()) kernels::lora_up(w.lora_o, x.lora_t, rows, x.tmp, E, false, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)

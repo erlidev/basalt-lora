@@ -10,6 +10,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+
 namespace basalt::models::museglimmer {
 
 bool MuseGlimmerModel::load_lora(const model::LoadRequest& req, std::string& err) {
@@ -28,6 +30,7 @@ bool MuseGlimmerModel::load_lora(const model::LoadRequest& req, std::string& err
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
     uint64_t bytes = 0;
     int adapted = 0;
+    int64_t stride_win = 0, stride_wide = 0;   // the floats of t a row takes, as lora_down writes it
     const auto upload = [&](const std::vector<model::LoraPartSpec>& parts, int64_t K, kernels::LoraProj& proj) {
         model::LoraHost h;
         if (!model::lora_stack(ad, parts, K, h, err)) return false;
@@ -43,6 +46,8 @@ bool MuseGlimmerModel::load_lora(const model::LoadRequest& req, std::string& err
         proj = h.shape;
         proj.a = a;
         proj.b = b;
+        stride_win = std::max(stride_win, kernels::lora_t_stride(proj, false));
+        stride_wide = std::max(stride_wide, kernels::lora_t_stride(proj, true));
         return true;
     };
     for (int l = 0; l < g.n_layers; ++l) {
@@ -59,9 +64,9 @@ bool MuseGlimmerModel::load_lora(const model::LoadRequest& req, std::string& err
               "Muse Glimmer (the text layers' q_proj, k_proj, v_proj and o_proj), e.g. " + left.front();
         return false;
     }
-    const int rows[3] = {window_rows(), kRows, kChunk};
+    const int64_t floats[3] = {window_rows() * stride_win, kRows * stride_win, kChunk * stride_wide};
     for (int i = 0; i < 3; ++i)
-        if (!(lora_t_[i] = static_cast<float*>(device_buf((uint64_t) rows[i] * kernels::kLoraMaxRanks * 4)))) {
+        if (!(lora_t_[i] = static_cast<float*>(device_buf((uint64_t) floats[i] * 4)))) {
             err = "--lora: out of device memory for its scratch";
             return false;
         }

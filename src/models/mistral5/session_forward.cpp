@@ -165,7 +165,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
         bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     }
-    if (li.on()) bk::lora_up(li, m_.lora_t(), rows, w.proj, P, stream_);
+    if (li.on()) bk::lora_up(li, m_.lora_t(), rows, w.proj, P, w.prompt_rows(rows), stream_);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
@@ -203,12 +203,12 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             const int n = std::min(slice, rows - r0);
             gdp_gate_norm(w.go + (size_t) r0 * s.out_cols(), w.proj + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
                           m_.lora_x(), nullptr, GdpCodes::Q8_1, stream_);
-            bk::lora_down(lo, m_.lora_x(), bk::LoraIn::F32, s.out_cols(), n, m_.lora_t() + (size_t) r0 * lo.ranks(), chunk,
+            bk::lora_down(lo, m_.lora_x(), bk::LoraIn::F32, s.out_cols(), n, m_.lora_t() + (size_t) r0 * bk::lora_t_stride(lo, chunk), chunk,
                           stream_);
         }
     }
     mx8(w, b.gdp.out, nullptr, rows, w.upd);
-    if (lo.on()) bk::lora_up(lo, m_.lora_t(), rows, w.upd, E, stream_);
+    if (lo.on()) bk::lora_up(lo, m_.lora_t(), rows, w.upd, E, chunk, stream_);
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -226,7 +226,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     // --lora: q, k and v's correction from the rows' floats, before the keys go to the cache
     if (s.lora_qkv.on()) bk::lora_down(s.lora_qkv, x, bk::LoraIn::F32, E, rows, m_.lora_t(), w.prompt_rows(rows), stream_);
     mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
-    if (s.lora_qkv.on()) bk::lora_up(s.lora_qkv, m_.lora_t(), rows, w.proj, ld, stream_);
+    if (s.lora_qkv.on()) bk::lora_up(s.lora_qkv, m_.lora_t(), rows, w.proj, ld, w.prompt_rows(rows), stream_);
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
@@ -326,7 +326,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         else bk::lora_down(lo, w.att, bk::LoraIn::F32, qd, rows, m_.lora_t(), true, stream_);
     }
     mx8(w, s.out, use_q8 ? nullptr : w.att, rows, out);
-    if (lo.on()) bk::lora_up(lo, m_.lora_t(), rows, out, g_.n_embd, stream_);
+    if (lo.on()) bk::lora_up(lo, m_.lora_t(), rows, out, g_.n_embd, !use_q8, stream_);
 }
 
 // The routed experts of the rows' inputs `x` (normed) into `out`: the router, the latent projection, the experts on the

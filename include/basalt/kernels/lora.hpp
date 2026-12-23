@@ -3,9 +3,10 @@
 // up to kLoraMaxParts adapters, each over its own output columns), in two launches: lora_down (t = x . A^T, every part's
 // A stacked into one matrix over the same input) and lora_up (y += scale * t_p . B_p^T, into the product's output).
 //
-// The adapter's matrices are BF16, the sums FP32. A value's reduction order is fixed by its own row and the kernel
-// alone (a warp per value over a window's rows, a tile of rows per block in a prompt chunk), so a row's correction does
-// not depend on the rows beside it in the call.
+// The adapter's matrices are BF16, the products on the tensor cores (m16n8k16, FP32 sums; an FP32 or q8_1 input as a
+// BF16 high and low half, so it keeps about 16 bits). lora_down cuts K into fixed slices (kLoraWindowSlice values for a
+// window, kLoraWideSlice for a prompt chunk), writes each slice's sums, and lora_up adds them in slice order: a value's
+// reduction order is fixed by K and the mode alone, so a row's correction does not depend on the rows beside it.
 #pragma once
 
 #include <cstdint>
@@ -14,6 +15,8 @@ namespace basalt::kernels {
 
 constexpr int kLoraMaxParts = 4;
 constexpr int kLoraMaxRanks = 128;   ///< the rank times the parts, at most
+constexpr int kLoraWindowSlice = 256;   ///< lora_down's K slice in a window (few rows: many slices keep the card busy)
+constexpr int kLoraWideSlice = 2048;    ///< and in a prompt chunk
 
 /// A projection's adapter on the card. a: [parts * r][K], the parts' A one after the other; b: each part's B
 /// [cols[p]][r] one after the other. Part p adds to the output columns col0[p] .. col0[p] + cols[p] - 1.
@@ -47,10 +50,18 @@ inline bool lora_shape_ok(const LoraProj& l, const char*& why) {
     return why == nullptr;
 }
 
-/// t [rows][l.ranks()] = x . A^T, x [rows] rows `ld_x` values apart in `fmt` (ld_x a multiple of 32 for Q8_1).
-/// `wide`: a prompt chunk's rows (tiles of rows a block; F32 or BF16 input), else a window's (a warp per value).
+/// The K slices of lora_down in this mode, and the floats of t a row takes: [slices][l.ranks()].
+inline int lora_slices(int64_t K, bool wide) {
+    const int64_t s = wide ? kLoraWideSlice : kLoraWindowSlice;
+    return (int) ((K + s - 1) / s);
+}
+inline int64_t lora_t_stride(const LoraProj& l, bool wide) { return (int64_t) lora_slices(l.K, wide) * l.ranks(); }
+
+/// t [rows][lora_t_stride(l, wide)] = the slices' sums of x . A^T, x [rows] rows `ld_x` values apart in `fmt` (ld_x even,
+/// a multiple of 32 for Q8_1). `wide`: a prompt chunk's rows, else a window's.
 void lora_down(const LoraProj& l, const void* x, LoraIn fmt, int64_t ld_x, int rows, float* t, bool wide, void* stream);
-/// y [rows] rows `ld_y` floats apart: columns col0[p] + i += scale * (t_p . B_p^T)[i], t as lora_down wrote it.
-void lora_up(const LoraProj& l, const float* t, int rows, float* y, int64_t ld_y, void* stream);
+/// y [rows] rows `ld_y` floats apart: columns col0[p] + i += scale * (t_p . B_p^T)[i], t as lora_down wrote it with the
+/// same `wide`.
+void lora_up(const LoraProj& l, const float* t, int rows, float* y, int64_t ld_y, bool wide, void* stream);
 
 }  // namespace basalt::kernels

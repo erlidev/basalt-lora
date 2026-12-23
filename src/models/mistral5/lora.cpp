@@ -21,6 +21,7 @@ bool Mistral5Model::load_lora(const model::LoadRequest& req, std::string& err) {
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.head_dim, hd = g.head_dim;
     uint64_t bytes = 0;
     int adapted = 0;
+    int64_t stride_win = 0, stride_wide = 0;   // the floats of t a row takes, as lora_down writes it
     // a projection's parts to the card; `proj` keeps its shape, its matrices' addresses filled in
     const auto upload = [&](const std::vector<model::LoraPartSpec>& parts, int64_t K, kernels::LoraProj& proj) {
         model::LoraHost h;
@@ -37,6 +38,8 @@ bool Mistral5Model::load_lora(const model::LoadRequest& req, std::string& err) {
         proj = h.shape;
         proj.a = a;
         proj.b = b;
+        stride_win = std::max(stride_win, kernels::lora_t_stride(proj, false));
+        stride_wide = std::max(stride_wide, kernels::lora_t_stride(proj, true));
         return true;
     };
     for (BlockWeights& w : blocks_[0]) {
@@ -61,7 +64,8 @@ bool Mistral5Model::load_lora(const model::LoadRequest& req, std::string& err) {
               "Mistral 5 (the attention's wq, wk, wv and wo), e.g. " + left.front();
         return false;
     }
-    lora_t_ = static_cast<float*>(device_buf((uint64_t) kLoraRows * kernels::kLoraMaxRanks * 4));
+    // a window's rows (kBatchCap at most, under kLoraSlice) or a prompt chunk's (kLoraRows at most)
+    lora_t_ = static_cast<float*>(device_buf((uint64_t) std::max(kLoraSlice * stride_win, kLoraRows * stride_wide) * 4));
     lora_x_ = static_cast<float*>(device_buf((uint64_t) kLoraSlice * std::max<int64_t>(s.out_cols(), qd) * 4));
     if (!lora_t_ || !lora_x_) {
         err = "--lora: out of device memory for its scratch";

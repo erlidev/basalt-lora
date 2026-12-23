@@ -140,8 +140,8 @@ public:
     const float* readout(int rank = 0) const { return readout_[rank]; }
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
     KvFmt kv_fmt() const { return kv_; }
-    /// --lora: the adapter's scratch on the main card, which the sessions share as they share the stream: t [kLoraRows]
-    /// [kLoraMaxRanks] between a projection's two adapter products, and the DeltaProduct output's floats of kLoraSlice
+    /// --lora: the adapter's scratch on the main card, which the sessions share as they share the stream: t between a projection's two
+    /// adapter products (kLoraRows rows of a prompt chunk or kLoraSlice of a window, kernels::lora_t_stride floats each), and the DeltaProduct output's floats of kLoraSlice
     /// rows (null: no adapter).
     static constexpr int kLoraRows = 16384, kLoraSlice = 1024;
     float* lora_t() const { return lora_t_; }

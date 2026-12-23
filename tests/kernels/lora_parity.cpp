@@ -118,9 +118,9 @@ bool run(const Case& c, bk::LoraIn fmt, int rows, bool wide, std::mt19937& rng) 
     uint8_t* dx = dev(raw);
     float* dy = dev(y0);
     float* dt = nullptr;
-    check(cudaMalloc(&dt, (size_t) rows * bk::kLoraMaxRanks * 4), "cudaMalloc t");
+    check(cudaMalloc(&dt, (size_t) rows * bk::lora_t_stride(l, wide) * 4), "cudaMalloc t");
     bk::lora_down(l, dx, fmt, c.K, rows, dt, wide, nullptr);
-    bk::lora_up(l, dt, rows, dy, c.ld_y, nullptr);
+    bk::lora_up(l, dt, rows, dy, c.ld_y, wide, nullptr);
     check(cudaDeviceSynchronize(), "run");
     std::vector<float> got(y0.size());
     check(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost), "copy out");
@@ -131,7 +131,7 @@ bool run(const Case& c, bk::LoraIn fmt, int rows, bool wide, std::mt19937& rng) 
         const uint8_t* x1 = dx + (fmt == bk::LoraIn::F32 ? (size_t) row * c.K * 4 : fmt == bk::LoraIn::BF16 ? (size_t) row * c.K * 2
                                                                                                          : (size_t) row * c.K / 32 * 36);
         bk::lora_down(l, x1, fmt, c.K, 1, dt, wide, nullptr);
-        bk::lora_up(l, dt, 1, dy1, c.ld_y, nullptr);
+        bk::lora_up(l, dt, 1, dy1, c.ld_y, wide, nullptr);
         check(cudaMemcpy(alone.data() + (size_t) row * c.ld_y, dy1, (size_t) c.ld_y * 4, cudaMemcpyDeviceToHost), "copy out 1");
         cudaFree(dy1);
     }
